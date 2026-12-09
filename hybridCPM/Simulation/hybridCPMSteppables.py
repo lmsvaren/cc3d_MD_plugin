@@ -142,6 +142,8 @@ class hybridCPMSteppable(SteppableBasePy):
         self.num_grid_pts = 0
         self.com_particle_idx = 0
         self.track_beads = False  # Set to True to enable trails/streaks
+        self.k_on = 0.05          # binding rate per unit time 
+        self.rng = np.random.default_rng(777)  # seeded RNG so runs are reproducible
 
 ### Change of coordinates from CC3D to HOOMD and vice versa. CC3D has a domain of [0, dim] while HOOMD has a centered domain of [-Lx/2, Lx/2].
     def cc3d_to_hoomd(self, pos_2d):
@@ -289,22 +291,23 @@ class hybridCPMSteppable(SteppableBasePy):
         # Tsingos et al 2023 has a loading_margin
 
 
-        #############################################################################
+        
         # # GRID OF FIBERS
-        # n = 512
-        # step = 10
-        # user_fibers = (
-            # # HORIZONTAL FIBERS (y = 10 to 190, step 5)
-            # [[(x, y) for x in range(0, n, step)] for y in range(0, n, step)] +
+        n = 512
+        step = 10
+        user_fibers = (
+             # HORIZONTAL FIBERS (y = 10 to 190, step 5)
+             [[(x, y) for x in range(0, n, step)] for y in range(0, n, step)] +
             
-            # # VERTICAL FIBERS (x = 10 to 190, step 5)
-            # [[(x, y) for y in range(0, n, step)] for x in range(0, n, step)]
-        # )
+             # VERTICAL FIBERS (x = 10 to 190, step 5)
+             [[(x, y) for y in range(0, n, step)] for x in range(0, n, step)]
+        )
+        
         
         # OUR SPLINES
-        with open('/Users/svaren/Documents/GitHub/cpm-ecm-migration/shg_splines_42.json', 'r', encoding='utf-8') as file:
-            data = json.load(file)
-        user_fibers = data['splines']
+        #with open('/Users/svaren/Documents/GitHub/cpm-ecm-migration/shg_splines_42.json', 'r', encoding='utf-8') as file:
+        #    data = json.load(file)
+        #user_fibers = data['splines']
         
         
         # # NO FIBERS
@@ -516,7 +519,10 @@ class hybridCPMSteppable(SteppableBasePy):
 
             # Convert coordinates
             cc3d_pts = self.hoomd_to_cc3d(hoomd_pts)
-            
+
+            dt_mcs = self.md_dt * self.md_steps_per_mcs # it's a bit awkward but I think this is the correct way to get the time step in MCS units?
+            p_bind = 1.0 - np.exp(-self.k_on * dt_mcs) # probability of binding within one MCS
+
             # Iterate through particles
             for particle_idx, (px, py) in enumerate(cc3d_pts):
                 current_type = snap.particles.typeid[particle_idx]
@@ -530,16 +536,16 @@ class hybridCPMSteppable(SteppableBasePy):
 
                 # For the particles within a cell pixel
                 if (ix, iy) in cell_pixels:
-                    # Make all particles FAs
-                    snap.particles.typeid[particle_idx] = 2 # adhesion bead (FA)
-                    
-                    # If the particle is not fa_integrins already, add it as new cite
-                    if particle_idx not in self.fa_integrins:
-                        self.fa_integrins[particle_idx] = self.N_0 #initialize new site
+                    # Only free beads can bind, and only with probability p_bind
+                    if current_type == 0:
+                        if self.rng.random() < p_bind:
+                            snap.particles.typeid[particle_idx] = 2   # adhesion bead (FA)
+                            self.fa_integrins[particle_idx] = self.N_0  # initialize new site
+                    # beads already type 2 and still inside the cell simply stay bound
                 else:
                     if current_type == 2:
-                        snap.particles.typeid[particle_idx] = 0 # Make free bead
-                        self.fa_integrins.pop(particle_idx, None) # Remove from fa_integrins dict
+                        snap.particles.typeid[particle_idx] = 0
+                        self.fa_integrins.pop(particle_idx, None)
 
             # Apply state directly to snapshot bond types
             for i in range(self.num_grid_pts):
